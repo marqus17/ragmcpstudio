@@ -4,7 +4,9 @@ public record IngestionConfig(
         String sourceDir,
         String dbPath,
         int chunkSize,
-        int chunkOverlap
+        int chunkOverlap,
+        String embedModel,
+        boolean incremental
 ) {
     public static final int DEFAULT_CHUNK_SIZE = 1000;
     public static final int DEFAULT_CHUNK_OVERLAP = 200;
@@ -24,9 +26,14 @@ public record IngestionConfig(
         }
         sourceDir = sourceDir.trim();
         dbPath = dbPath.trim();
+        embedModel = (embedModel == null || embedModel.isBlank()) ? null : embedModel.trim();
     }
 
     public IngestionConfig(String sourceDir, String dbPath) {
-        this(sourceDir, dbPath, DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP);
+        this(sourceDir, dbPath, DEFAULT_CHUNK_SIZE, DEFAULT_CHUNK_OVERLAP, null, false);
+    }
+
+    public IngestionConfig(String sourceDir, String dbPath, int chunkSize, int chunkOverlap) {
+        this(sourceDir, dbPath, chunkSize, chunkOverlap, null, false);
     }
 }

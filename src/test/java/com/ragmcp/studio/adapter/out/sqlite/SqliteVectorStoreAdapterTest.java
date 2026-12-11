@@ -152,4 +152,64 @@ class SqliteVectorStoreAdapterTest {
 
         assertThat(adapter.searchByFts5(dbFile.toString(), "operators safely", 5)).isEmpty();
     }
+
+    @Test
+    void fts5FiltersStopWordsSupportsDiacriticsAndBoostsTitleMatches() {
+        SqliteVectorStoreAdapter adapter = new SqliteVectorStoreAdapter();
+        Path dbFile = tempDir.resolve("fts-fr.sqlite");
+
+        adapter.initializeDatabase(dbFile.toString(), "e5-small-v2-q", 2);
+        adapter.saveChunks(dbFile.toString(), List.of(
+                new Chunk(null, "body.md", "Notes diverses", "Configuration du reseau interne et proxy", new float[]{1.0f, 0.0f}),
+                new Chunk(null, "title.md", "Configuration R\u00e9seau", "Details techniques de connexion reseau", new float[]{0.0f, 1.0f})
+        ));
+
+        // Stop words ("comment", "configurer", "le") should be stripped, keeping meaningful terms
+        assertThat(SqliteVectorStoreAdapter.sanitizeFts5Query("comment le r\u00e9seau de la VM"))
+                .isEqualTo("\"r\u00e9seau\" OR \"VM\"");
+        // Fallback when all tokens are stop words
+        assertThat(SqliteVectorStoreAdapter.sanitizeFts5Query("de la"))
+                .isEqualTo("\"de\" OR \"la\"");
+
+        // Diacritics-insensitive match ("reseau" matches "Réseau") and title match gets higher BM25 weight
+        List<ScoredChunk> hits = adapter.searchByFts5(dbFile.toString(), "comment configurer le reseau", 5);
+        assertThat(hits).hasSize(2);
+        assertThat(hits.get(0).source()).isEqualTo("title.md");
+    }
+
+    @Test
+    void replaceAndDeleteDocumentManageHashesChunksAndFts5Atomically() {
+        SqliteVectorStoreAdapter adapter = new SqliteVectorStoreAdapter();
+        Path dbFile = tempDir.resolve("incremental.sqlite");
+
+        adapter.initializeDatabase(dbFile.toString(), "e5-small-v2-q", 2);
+        adapter.replaceDocumentChunks(dbFile.toString(), "doc1.md", "hash-v1", List.of(
+                new Chunk(null, "doc1.md", "Doc 1", "Initial version alpha", new float[]{1.0f, 0.0f})
+        ));
+        adapter.replaceDocumentChunks(dbFile.toString(), "doc2.md", "hash-2", List.of(
+                new Chunk(null, "doc2.md", "Doc 2", "Second document beta", new float[]{0.0f, 1.0f})
+        ));
+
+        assertThat(adapter.listDocumentHashes(dbFile.toString()))
+                .containsEntry("doc1.md", "hash-v1")
+                .containsEntry("doc2.md", "hash-2");
+
+        // Replace doc1 with v2
+        adapter.replaceDocumentChunks(dbFile.toString(), "doc1.md", "hash-v2", List.of(
+                new Chunk(null, "doc1.md", "Doc 1", "Updated version gamma", new float[]{0.5f, 0.5f}),
+                new Chunk(null, "doc1.md", "Doc 1", "Extra chunk delta", new float[]{0.6f, 0.4f})
+        ));
+
+        assertThat(adapter.listDocumentHashes(dbFile.toString())).containsEntry("doc1.md", "hash-v2");
+        assertThat(adapter.searchByFts5(dbFile.toString(), "alpha", 5)).isEmpty();
+        assertThat(adapter.searchByFts5(dbFile.toString(), "gamma", 5)).hasSize(1);
+        assertThat(adapter.listIndexedSources(dbFile.toString()))
+                .containsExactly(new SourceSummary("doc1.md", 2L), new SourceSummary("doc2.md", 1L));
+
+        // Delete doc2
+        assertThat(adapter.deleteDocument(dbFile.toString(), "doc2.md")).isTrue();
+        assertThat(adapter.deleteDocument(dbFile.toString(), "doc2.md")).isFalse();
+        assertThat(adapter.listDocumentHashes(dbFile.toString())).doesNotContainKey("doc2.md");
+        assertThat(adapter.searchByFts5(dbFile.toString(), "beta", 5)).isEmpty();
+    }
 }

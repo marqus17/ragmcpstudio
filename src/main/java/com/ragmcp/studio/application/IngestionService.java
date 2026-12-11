@@ -1,12 +1,16 @@
 package com.ragmcp.studio.application;
 
 import com.ragmcp.studio.domain.model.Chunk;
+import com.ragmcp.studio.domain.model.DatabaseMetadata;
 import com.ragmcp.studio.domain.model.DocumentContent;
+import com.ragmcp.studio.domain.model.DocumentUpsertResult;
+import com.ragmcp.studio.domain.model.EmbeddingModelInfo;
 import com.ragmcp.studio.domain.model.IngestionConfig;
 import com.ragmcp.studio.domain.model.IngestionProgress;
 import com.ragmcp.studio.domain.port.DocumentExtractorPort;
 import com.ragmcp.studio.domain.port.EmbeddingPort;
 import com.ragmcp.studio.domain.port.VectorStorePort;
+import com.ragmcp.studio.domain.service.ContentHash;
 import com.ragmcp.studio.domain.service.DocumentChunker;
 
 import java.nio.file.Files;
@@ -15,8 +19,11 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -61,13 +68,98 @@ public class IngestionService implements AutoCloseable {
 
         cancelRequested.set(false);
         List<String> initialLogs = new ArrayList<>();
-        appendLog(initialLogs, "Starting ingestion from " + config.sourceDir() + " -> " + config.dbPath());
+        String modeLabel = config.incremental() ? "incremental sync" : "full ingestion";
+        appendLog(initialLogs, "Starting " + modeLabel + " from " + config.sourceDir() + " -> " + config.dbPath());
 
         IngestionProgress initial = new IngestionProgress.Running(0, 0, 0, "", initialLogs);
         publish(initial);
 
         executor.submit(() -> executeIngestion(config, initialLogs));
         return initial;
+    }
+
+    public DocumentUpsertResult upsertDocument(
+            String dbPath,
+            String source,
+            String title,
+            String content,
+            String contentHash,
+            Integer chunkSize,
+            Integer chunkOverlap,
+            String requestedModel
+    ) {
+        if (dbPath == null || dbPath.isBlank()) {
+            throw new IllegalArgumentException("dbPath must not be blank");
+        }
+        if (source == null || source.isBlank()) {
+            throw new IllegalArgumentException("source must not be blank");
+        }
+        if (content == null) {
+            throw new IllegalArgumentException("content must not be null");
+        }
+        if (running.get()) {
+            throw new IllegalStateException("Cannot upsert a document while a batch ingestion job is running");
+        }
+
+        String cleanDbPath = dbPath.trim();
+        String cleanSource = source.trim();
+        String cleanTitle = (title == null || title.isBlank()) ? cleanSource : title.trim();
+        int effectiveChunkSize = chunkSize != null ? chunkSize : IngestionConfig.DEFAULT_CHUNK_SIZE;
+        int effectiveChunkOverlap = chunkOverlap != null ? chunkOverlap : IngestionConfig.DEFAULT_CHUNK_OVERLAP;
+        String effectiveHash = (contentHash == null || contentHash.isBlank())
+                ? ContentHash.sha256(content)
+                : contentHash.trim();
+
+        String activeModel;
+        if (!vectorStore.databaseExists(cleanDbPath)) {
+            EmbeddingModelInfo modelInfo = embeddingPort.modelInfo(requestedModel);
+            activeModel = modelInfo.id();
+            vectorStore.initializeDatabase(cleanDbPath, activeModel, modelInfo.dimensions());
+        } else {
+            DatabaseMetadata metadata = vectorStore.readMetadata(cleanDbPath);
+            activeModel = resolveAndValidateExistingModel(metadata, requestedModel);
+            Map<String, String> existingHashes = vectorStore.listDocumentHashes(cleanDbPath);
+            if (effectiveHash.equals(existingHashes.get(cleanSource))) {
+                int existingCount = vectorStore.listIndexedSources(cleanDbPath).stream()
+                        .filter(s -> s.source().equals(cleanSource))
+                        .mapToInt(s -> (int) s.chunkCount())
+                        .findFirst()
+                        .orElse(0);
+                return new DocumentUpsertResult(cleanDbPath, cleanSource, effectiveHash, existingCount, activeModel, true);
+            }
+        }
+
+        DocumentContent document = new DocumentContent(cleanSource, cleanTitle, content);
+        List<Chunk> chunks = documentChunker.chunk(document, effectiveChunkSize, effectiveChunkOverlap);
+
+        List<Chunk> embeddedChunks = new ArrayList<>(chunks.size());
+        for (Chunk chunk : chunks) {
+            float[] vector = embeddingPort.embedDocument(activeModel, chunk.content());
+            embeddedChunks.add(chunk.withEmbedding(vector));
+        }
+
+        vectorStore.replaceDocumentChunks(cleanDbPath, cleanSource, effectiveHash, embeddedChunks);
+        return new DocumentUpsertResult(cleanDbPath, cleanSource, effectiveHash, embeddedChunks.size(), activeModel, false);
+    }
+
+    public boolean deleteDocument(String dbPath, String source) {
+        if (dbPath == null || dbPath.isBlank()) {
+            throw new IllegalArgumentException("dbPath must not be blank");
+        }
+        if (source == null || source.isBlank()) {
+            throw new IllegalArgumentException("source must not be blank");
+        }
+        if (running.get()) {
+            throw new IllegalStateException("Cannot delete a document while a batch ingestion job is running");
+        }
+        return vectorStore.deleteDocument(dbPath.trim(), source.trim());
+    }
+
+    public Map<String, String> listDocumentHashes(String dbPath) {
+        if (dbPath == null || dbPath.isBlank()) {
+            throw new IllegalArgumentException("dbPath must not be blank");
+        }
+        return vectorStore.listDocumentHashes(dbPath.trim());
     }
 
     public void cancel() {
@@ -99,6 +191,9 @@ public class IngestionService implements AutoCloseable {
         int processedFiles = 0;
         int totalFiles = 0;
         int totalChunks = 0;
+        int updatedFiles = 0;
+        int skippedUnchanged = 0;
+        int deletedFiles = 0;
 
         try {
             Path rootDir = Path.of(config.sourceDir());
@@ -117,13 +212,31 @@ public class IngestionService implements AutoCloseable {
                 return;
             }
 
-            String embedModel = embeddingPort.modelName();
-            int dimensions = embeddingPort.dimensions();
-            appendLog(logs, "Using embedded ONNX model '" + embedModel + "' (" + dimensions + " dimensions)");
+            boolean incrementalSync = config.incremental() && vectorStore.databaseExists(config.dbPath());
+            String embedModel;
+            int dimensions;
+            Map<String, String> existingHashes;
 
-            vectorStore.initializeDatabase(config.dbPath(), embedModel, dimensions);
-            appendLog(logs, "Initialized SQLite vector store at " + config.dbPath());
+            if (incrementalSync) {
+                DatabaseMetadata metadata = vectorStore.readMetadata(config.dbPath());
+                embedModel = resolveAndValidateExistingModel(metadata, config.embedModel());
+                dimensions = embeddingPort.modelInfo(embedModel).dimensions();
+                existingHashes = vectorStore.listDocumentHashes(config.dbPath());
+                appendLog(logs, "Incremental sync on existing database using model '" + embedModel
+                        + "' (" + dimensions + " dimensions, " + existingHashes.size() + " tracked document(s))");
+            } else {
+                EmbeddingModelInfo modelInfo = embeddingPort.modelInfo(config.embedModel());
+                embedModel = modelInfo.id();
+                dimensions = modelInfo.dimensions();
+                existingHashes = Map.of();
+                appendLog(logs, "Using embedded ONNX model '" + embedModel + "' (" + dimensions + " dimensions)");
+                vectorStore.initializeDatabase(config.dbPath(), embedModel, dimensions);
+                appendLog(logs, "Initialized SQLite vector store at " + config.dbPath());
+            }
+
             publish(new IngestionProgress.Running(0, totalFiles, 0, "", logs));
+
+            Set<String> seenSources = new HashSet<>();
 
             for (Path file : files) {
                 if (cancelRequested.get()) {
@@ -134,13 +247,28 @@ public class IngestionService implements AutoCloseable {
                 }
 
                 String displayPath = relativizeSafe(rootDir, file);
+                seenSources.add(displayPath);
                 publish(new IngestionProgress.Running(processedFiles, totalFiles, totalChunks, displayPath, logs));
 
                 try {
                     DocumentContent document = documentExtractor.extract(rootDir, file);
+                    String hash = ContentHash.sha256(document.content());
+
+                    if (incrementalSync && hash.equals(existingHashes.get(document.source()))) {
+                        skippedUnchanged++;
+                        processedFiles++;
+                        appendLog(logs, "Unchanged (skipped): " + displayPath);
+                        publish(new IngestionProgress.Running(processedFiles, totalFiles, totalChunks, displayPath, logs));
+                        continue;
+                    }
+
                     List<Chunk> chunks = documentChunker.chunk(document, config.chunkSize(), config.chunkOverlap());
 
                     if (chunks.isEmpty()) {
+                        if (incrementalSync && existingHashes.containsKey(document.source())) {
+                            vectorStore.deleteDocument(config.dbPath(), document.source());
+                            deletedFiles++;
+                        }
                         appendLog(logs, "Skipped empty file: " + displayPath);
                         processedFiles++;
                         publish(new IngestionProgress.Running(processedFiles, totalFiles, totalChunks, displayPath, logs));
@@ -155,12 +283,13 @@ public class IngestionService implements AutoCloseable {
                             publish(new IngestionProgress.Cancelled(processedFiles, totalFiles, logs));
                             return;
                         }
-                        float[] vector = embeddingPort.embedDocument(chunk.content());
+                        float[] vector = embeddingPort.embedDocument(embedModel, chunk.content());
                         embeddedChunks.add(chunk.withEmbedding(vector));
                     }
 
-                    vectorStore.saveChunks(config.dbPath(), embeddedChunks);
+                    vectorStore.replaceDocumentChunks(config.dbPath(), document.source(), hash, embeddedChunks);
                     totalChunks += embeddedChunks.size();
+                    updatedFiles++;
                     processedFiles++;
                     appendLog(logs, "Indexed " + displayPath + " (" + embeddedChunks.size() + " chunk(s))");
                     publish(new IngestionProgress.Running(processedFiles, totalFiles, totalChunks, displayPath, logs));
@@ -171,9 +300,26 @@ public class IngestionService implements AutoCloseable {
                 }
             }
 
+            if (incrementalSync) {
+                for (String existingSource : existingHashes.keySet()) {
+                    if (!seenSources.contains(existingSource)) {
+                        if (vectorStore.deleteDocument(config.dbPath(), existingSource)) {
+                            deletedFiles++;
+                            appendLog(logs, "Removed deleted file from index: " + existingSource);
+                        }
+                    }
+                }
+            }
+
             vectorStore.evictCache(config.dbPath());
             long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
-            appendLog(logs, "Completed: " + processedFiles + " file(s), " + totalChunks + " chunk(s) in " + durationMs + " ms");
+            if (incrementalSync) {
+                appendLog(logs, "Sync completed: " + updatedFiles + " updated, " + skippedUnchanged
+                        + " unchanged, " + deletedFiles + " deleted (" + totalChunks + " chunk(s) written) in "
+                        + durationMs + " ms");
+            } else {
+                appendLog(logs, "Completed: " + processedFiles + " file(s), " + totalChunks + " chunk(s) in " + durationMs + " ms");
+            }
             publish(new IngestionProgress.Completed(processedFiles, totalChunks, durationMs, logs));
         } catch (Throwable error) {
             String message = safeMessage(error);
@@ -182,6 +328,23 @@ public class IngestionService implements AutoCloseable {
         } finally {
             running.set(false);
         }
+    }
+
+    private String resolveAndValidateExistingModel(DatabaseMetadata metadata, String requestedModel) {
+        if (metadata == null || metadata.embedModel() == null || metadata.embedModel().isBlank()) {
+            throw new IllegalStateException("Database metadata is missing embed_model");
+        }
+        String dbModel = metadata.embedModel().trim();
+        if (requestedModel != null && !requestedModel.isBlank() && !dbModel.equals(requestedModel.trim())) {
+            throw new IllegalStateException(
+                    "Database was indexed with model '" + dbModel + "', cannot incrementally update with '"
+                            + requestedModel.trim() + "'. Run a full re-index to switch models.");
+        }
+        if (!embeddingPort.supportsModel(dbModel)) {
+            throw new IllegalStateException(
+                    "Database model '" + dbModel + "' is not supported by this instance.");
+        }
+        return dbModel;
     }
 
     private void publish(IngestionProgress state) {

@@ -42,6 +42,34 @@ class EmbeddedOnnxEmbeddingAdapterTest {
     }
 
     @Test
+    void exposesCatalogOfEmbeddedModelsAndSupportsEachOffline() {
+        assertThat(adapter.availableModels())
+                .extracting(m -> m.id())
+                .containsExactly("e5-small-v2-q", "bge-small-en-v1.5-q", "all-minilm-l6-v2-q");
+
+        assertThat(adapter.availableModels()).allSatisfy(m -> {
+            assertThat(m.dimensions()).isEqualTo(384);
+            assertThat(m.specialty()).isNotBlank();
+            assertThat(m.strengths()).isNotBlank();
+            assertThat(m.tradeoffs()).isNotBlank();
+        });
+
+        assertThat(adapter.embedDocument("bge-small-en-v1.5-q", "SQLite WAL mode allows concurrent readers."))
+                .hasSize(384);
+        assertThat(adapter.embedQuery("bge-small-en-v1.5-q", "How does SQLite WAL work?"))
+                .hasSize(384);
+
+        assertThat(adapter.embedDocument("all-minilm-l6-v2-q", "Quick FAQ entry about proxy settings."))
+                .hasSize(384);
+        assertThat(adapter.embedQuery("all-minilm-l6-v2-q", "proxy settings"))
+                .hasSize(384);
+
+        assertThatThrownBy(() -> adapter.embedQuery("unknown-model", "hello"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported embedded model");
+    }
+
+    @Test
     void rejectsNullInput() {
         assertThatThrownBy(() -> adapter.embedDocument(null))
                 .isInstanceOf(IllegalArgumentException.class);

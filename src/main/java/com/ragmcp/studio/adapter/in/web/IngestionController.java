@@ -31,6 +31,15 @@ public class IngestionController {
 
     @PostMapping("/start")
     public ResponseEntity<IngestionProgressResponse> start(@RequestBody StartIngestionRequest request) {
+        return startInternal(request, Boolean.TRUE.equals(request != null ? request.incremental() : null));
+    }
+
+    @PostMapping("/sync")
+    public ResponseEntity<IngestionProgressResponse> sync(@RequestBody StartIngestionRequest request) {
+        return startInternal(request, true);
+    }
+
+    private ResponseEntity<IngestionProgressResponse> startInternal(StartIngestionRequest request, boolean incremental) {
         if (request == null) {
             throw new IllegalArgumentException("Request body must not be null");
         }
@@ -41,7 +50,9 @@ public class IngestionController {
                 request.sourceDir(),
                 request.dbPath(),
                 chunkSize,
-                chunkOverlap
+                chunkOverlap,
+                request.embedModel(),
+                incremental
         );
 
         IngestionProgress progress = ingestionService.startIngestion(config);

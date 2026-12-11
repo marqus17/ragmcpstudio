@@ -326,11 +326,30 @@ class DynamicMcpServerAdapterTest {
         final AtomicBoolean failMetadata = new AtomicBoolean(false);
 
         @Override
+        public boolean databaseExists(String dbPath) {
+            return true;
+        }
+
+        @Override
         public void initializeDatabase(String dbPath, String embedModel, int dimensions) {
         }
 
         @Override
         public void saveChunks(String dbPath, List<Chunk> chunks) {
+        }
+
+        @Override
+        public void replaceDocumentChunks(String dbPath, String source, String contentHash, List<Chunk> chunks) {
+        }
+
+        @Override
+        public boolean deleteDocument(String dbPath, String source) {
+            return false;
+        }
+
+        @Override
+        public java.util.Map<String, String> listDocumentHashes(String dbPath) {
+            return java.util.Map.of();
         }
 
         @Override

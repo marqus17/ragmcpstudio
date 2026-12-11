@@ -8,6 +8,7 @@ import com.ragmcp.studio.adapter.in.web.dto.McpStatusResponse;
 import com.ragmcp.studio.adapter.in.web.dto.SearchTestRequest;
 import com.ragmcp.studio.application.SearchService;
 import com.ragmcp.studio.domain.model.DatabaseMetadata;
+import com.ragmcp.studio.domain.model.EmbeddingModelInfo;
 import com.ragmcp.studio.domain.model.McpServerStatus;
 import com.ragmcp.studio.domain.model.SearchResult;
 import com.ragmcp.studio.domain.model.SourceSummary;
@@ -44,6 +45,11 @@ public class McpAdminController {
     ) {
         this.mcpServerController = Objects.requireNonNull(mcpServerController, "mcpServerController must not be null");
         this.searchService = Objects.requireNonNull(searchService, "searchService must not be null");
+    }
+
+    @GetMapping("/models")
+    public List<EmbeddingModelInfo> listModels() {
+        return searchService.availableModels();
     }
 
     @GetMapping("/db/inspect")
