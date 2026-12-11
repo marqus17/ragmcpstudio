@@ -40,11 +40,37 @@ class DocumentChunkerTest {
         assertThat(chunks.get(0).title()).isEqualTo("Guide > Overview");
         assertThat(chunks.get(0).content()).contains("# Overview").contains("local vectorization tool");
 
-        assertThat(chunks.get(1).title()).isEqualTo("Guide > Architecture");
+        assertThat(chunks.get(1).title()).isEqualTo("Guide > Overview > Architecture");
         assertThat(chunks.get(1).content()).contains("## Architecture").contains("hexagonal architecture");
 
-        assertThat(chunks.get(2).title()).isEqualTo("Guide > Search Engine");
+        assertThat(chunks.get(2).title()).isEqualTo("Guide > Overview > Search Engine");
         assertThat(chunks.get(2).content()).contains("## Search Engine").contains("SQLite FTS5");
+    }
+
+    @Test
+    void buildsFullBreadcrumbHierarchyAcrossHeadingLevels() {
+        String markdown = """
+                # Guide
+                Intro.
+
+                ## Backend
+                Backend overview.
+
+                ### SQLite
+                WAL mode details.
+
+                ## Frontend
+                Vanilla JS details.
+                """;
+
+        DocumentContent doc = new DocumentContent("docs/guide.md", "Guide", markdown);
+        List<Chunk> chunks = chunker.chunk(doc, 500, 50);
+
+        assertThat(chunks).hasSize(4);
+        assertThat(chunks.get(0).title()).isEqualTo("Guide");
+        assertThat(chunks.get(1).title()).isEqualTo("Guide > Backend");
+        assertThat(chunks.get(2).title()).isEqualTo("Guide > Backend > SQLite");
+        assertThat(chunks.get(3).title()).isEqualTo("Guide > Frontend");
     }
 
     @Test

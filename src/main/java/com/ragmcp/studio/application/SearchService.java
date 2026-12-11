@@ -1,6 +1,7 @@
 package com.ragmcp.studio.application;
 
 import com.ragmcp.studio.domain.model.DatabaseMetadata;
+import com.ragmcp.studio.domain.model.EmbeddingModelInfo;
 import com.ragmcp.studio.domain.model.ScoredChunk;
 import com.ragmcp.studio.domain.model.SearchResult;
 import com.ragmcp.studio.domain.model.SourceSummary;
@@ -46,14 +47,21 @@ public class SearchService {
         if (metadata == null || metadata.embedModel() == null || metadata.embedModel().isBlank()) {
             throw new IllegalStateException("Database metadata is missing embed_model for: " + dbPath);
         }
-        if (metadata.dimensions() != embeddingPort.dimensions()) {
+        String dbModel = metadata.embedModel().trim();
+        if (!embeddingPort.supportsModel(dbModel)) {
             throw new IllegalStateException(
-                    "Database dimensions (" + metadata.dimensions() + ", model '" + metadata.embedModel()
-                            + "') do not match embedded model '" + embeddingPort.modelName()
-                            + "' (" + embeddingPort.dimensions() + " dimensions). Please re-index with this version.");
+                    "Database model '" + dbModel + "' is not supported by this instance. Available models: "
+                            + embeddingPort.availableModels().stream().map(m -> m.id()).toList());
+        }
+        int expectedDimensions = embeddingPort.modelInfo(dbModel).dimensions();
+        if (metadata.dimensions() != expectedDimensions) {
+            throw new IllegalStateException(
+                    "Database dimensions (" + metadata.dimensions() + ", model '" + dbModel
+                            + "') do not match embedded model '" + dbModel
+                            + "' (" + expectedDimensions + " dimensions). Please re-index with this version.");
         }
 
-        float[] queryEmbedding = embeddingPort.embedQuery(query);
+        float[] queryEmbedding = embeddingPort.embedQuery(dbModel, query);
         int candidateLimit = Math.max(MIN_CANDIDATES, topK * CANDIDATE_MULTIPLIER);
 
         List<ScoredChunk> vectorResults = vectorStore.searchByVector(dbPath, queryEmbedding, candidateLimit);
@@ -74,5 +82,9 @@ public class SearchService {
             throw new IllegalArgumentException("dbPath must not be blank");
         }
         return vectorStore.readMetadata(dbPath);
+    }
+
+    public List<EmbeddingModelInfo> availableModels() {
+        return embeddingPort.availableModels();
     }
 }

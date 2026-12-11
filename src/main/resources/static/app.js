@@ -94,8 +94,75 @@
     const ingestionForm = document.getElementById("ingestion-form");
     const ingSourceDir = document.getElementById("ing-source-dir");
     const ingDbPath = document.getElementById("ing-db-path");
+    const ingEmbedModel = document.getElementById("ing-embed-model");
+    const ingIncremental = document.getElementById("ing-incremental");
+    const modelSpecCard = document.getElementById("model-spec-card");
+    const modelSpecSpecialty = document.getElementById("model-spec-specialty");
+    const modelSpecBadge = document.getElementById("model-spec-badge");
+    const modelSpecTags = document.getElementById("model-spec-tags");
+    const modelSpecStrengths = document.getElementById("model-spec-strengths");
+    const modelSpecTradeoffs = document.getElementById("model-spec-tradeoffs");
     const ingChunkSize = document.getElementById("ing-chunk-size");
     const ingChunkOverlap = document.getElementById("ing-chunk-overlap");
+
+    let availableModels = [];
+
+    function renderModelSpec(modelId) {
+        const model = availableModels.find((m) => m.id === modelId);
+        if (!model) {
+            modelSpecCard.classList.add("hidden");
+            return;
+        }
+        modelSpecSpecialty.textContent = model.specialty || model.displayName;
+        modelSpecBadge.classList.toggle("hidden", !model.recommended);
+
+        const tags = [
+            `${model.dimensions} dim.`,
+            `Max ${model.maxTokens} tokens`,
+            model.sizeEstimate,
+            model.retrievalType,
+            model.languages
+        ].filter(Boolean);
+
+        modelSpecTags.innerHTML = "";
+        tags.forEach((label) => {
+            const span = document.createElement("span");
+            span.className = "model-spec-tag";
+            span.textContent = label;
+            modelSpecTags.appendChild(span);
+        });
+
+        modelSpecStrengths.textContent = model.strengths || "\u2014";
+        modelSpecTradeoffs.textContent = model.tradeoffs || "\u2014";
+        modelSpecCard.classList.remove("hidden");
+    }
+
+    async function loadEmbeddingModels() {
+        try {
+            const models = await apiFetch("/api/models");
+            if (!Array.isArray(models) || models.length === 0) {
+                return;
+            }
+            availableModels = models;
+            ingEmbedModel.innerHTML = "";
+            models.forEach((m) => {
+                const option = document.createElement("option");
+                option.value = m.id;
+                option.textContent = `${m.displayName} (${m.id}) \u2014 ${m.specialty}`;
+                if (m.recommended) {
+                    option.selected = true;
+                }
+                ingEmbedModel.appendChild(option);
+            });
+            renderModelSpec(ingEmbedModel.value);
+        } catch (err) {
+            showToast(`Impossible de charger le catalogue des mod\u00e8les : ${err.message}`, "error");
+        }
+    }
+
+    ingEmbedModel.addEventListener("change", () => {
+        renderModelSpec(ingEmbedModel.value);
+    });
     const btnStartIngestion = document.getElementById("btn-start-ingestion");
     const btnCancelIngestion = document.getElementById("btn-cancel-ingestion");
     const btnUseDbInMcp = document.getElementById("btn-use-db-in-mcp");
@@ -213,16 +280,19 @@
             sourceDir: ingSourceDir.value.trim(),
             dbPath: ingDbPath.value.trim(),
             chunkSize: parseInt(ingChunkSize.value, 10) || 1000,
-            chunkOverlap: parseInt(ingChunkOverlap.value, 10) || 0
+            chunkOverlap: parseInt(ingChunkOverlap.value, 10) || 0,
+            embedModel: ingEmbedModel.value || null,
+            incremental: Boolean(ingIncremental.checked)
         };
 
         try {
-            const progress = await apiFetch("/api/ingestion/start", {
+            const endpoint = payload.incremental ? "/api/ingestion/sync" : "/api/ingestion/start";
+            const progress = await apiFetch(endpoint, {
                 method: "POST",
                 body: JSON.stringify(payload)
             });
             renderIngestionProgress(progress);
-            showToast("Vectorisation d\u00e9marr\u00e9e", "success");
+            showToast(payload.incremental ? "Synchronisation incr\u00e9mentale d\u00e9marr\u00e9e" : "Vectorisation d\u00e9marr\u00e9e", "success");
         } catch (err) {
             ingErrorBanner.textContent = err.message;
             ingErrorBanner.classList.remove("hidden");
@@ -823,6 +893,7 @@
 
     // ----- Initial Load -----
     opencodeSnippet.textContent = buildLocalOpencodeSnippet("http://localhost:8081/mcp");
+    loadEmbeddingModels();
     connectIngestionEvents();
     refreshMcpStatus();
 })();

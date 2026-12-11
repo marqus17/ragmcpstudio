@@ -4,6 +4,8 @@ public record StartIngestionRequest(
         String sourceDir,
         String dbPath,
         Integer chunkSize,
-        Integer chunkOverlap
+        Integer chunkOverlap,
+        String embedModel,
+        Boolean incremental
 ) {
 }

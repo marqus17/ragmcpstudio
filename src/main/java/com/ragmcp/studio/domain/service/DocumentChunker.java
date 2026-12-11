@@ -65,7 +65,7 @@ public final class DocumentChunker {
         String[] lines = text.split("\n", -1);
         List<Section> sections = new ArrayList<>();
         StringBuilder currentBody = new StringBuilder();
-        String currentHeading = null;
+        List<HeadingEntry> headingStack = new ArrayList<>();
         boolean inCodeFence = false;
         boolean foundAnyHeading = false;
 
@@ -83,12 +83,17 @@ public final class DocumentChunker {
                     foundAnyHeading = true;
                     if (!currentBody.isEmpty() && !currentBody.toString().isBlank()) {
                         sections.add(new Section(
-                                combineTitle(baseTitle, currentHeading),
+                                buildBreadcrumbTitle(baseTitle, headingStack),
                                 currentBody.toString().trim()
                         ));
                     }
                     currentBody.setLength(0);
-                    currentHeading = matcher.group(2).trim();
+                    int level = matcher.group(1).length();
+                    String headingText = matcher.group(2).trim();
+                    while (!headingStack.isEmpty() && headingStack.getLast().level() >= level) {
+                        headingStack.removeLast();
+                    }
+                    headingStack.add(new HeadingEntry(level, headingText));
                     appendLine(currentBody, line);
                     continue;
                 }
@@ -103,7 +108,7 @@ public final class DocumentChunker {
 
         if (!currentBody.isEmpty() && !currentBody.toString().isBlank()) {
             sections.add(new Section(
-                    combineTitle(baseTitle, currentHeading),
+                    buildBreadcrumbTitle(baseTitle, headingStack),
                     currentBody.toString().trim()
             ));
         }
@@ -111,14 +116,28 @@ public final class DocumentChunker {
         return sections;
     }
 
-    private String combineTitle(String baseTitle, String heading) {
-        if (heading == null || heading.isBlank()) {
-            return baseTitle == null ? "" : baseTitle;
+    private String buildBreadcrumbTitle(String baseTitle, List<HeadingEntry> headingStack) {
+        String cleanBase = baseTitle == null ? "" : baseTitle.trim();
+        if (headingStack == null || headingStack.isEmpty()) {
+            return cleanBase;
         }
-        if (baseTitle == null || baseTitle.isBlank() || baseTitle.equalsIgnoreCase(heading)) {
-            return heading;
+        StringBuilder sb = new StringBuilder();
+        if (!cleanBase.isEmpty() && !cleanBase.equalsIgnoreCase(headingStack.getFirst().text())) {
+            sb.append(cleanBase);
         }
-        return baseTitle + " > " + heading;
+        for (HeadingEntry entry : headingStack) {
+            if (entry.text().isBlank()) {
+                continue;
+            }
+            if (!sb.isEmpty()) {
+                sb.append(" > ");
+            }
+            sb.append(entry.text());
+        }
+        return sb.toString();
+    }
+
+    private record HeadingEntry(int level, String text) {
     }
 
     private List<String> splitText(String text, int chunkSize, int chunkOverlap) {

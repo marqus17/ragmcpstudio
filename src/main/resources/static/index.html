@@ -73,8 +73,27 @@
                     </div>
 
                     <div class="field field-full">
-                        <label>Moteur d'embedding embarqu&eacute;</label>
-                        <p class="hint"><code>e5-small-v2-q</code> (ONNX Runtime, 384 dimensions, 100 % local et hors-ligne &mdash; aucune d&eacute;pendance externe)</p>
+                        <label for="ing-embed-model">Mod&egrave;le d'embedding embarqu&eacute; (100 % local ONNX)</label>
+                        <select id="ing-embed-model" name="embedModel">
+                            <option value="e5-small-v2-q">Chargement des mod&egrave;les...</option>
+                        </select>
+                        <div id="model-spec-card" class="model-spec-card hidden">
+                            <div class="model-spec-header">
+                                <strong id="model-spec-specialty"></strong>
+                                <span id="model-spec-badge" class="mini-badge hidden">Recommand&eacute;</span>
+                            </div>
+                            <div id="model-spec-tags" class="model-spec-tags"></div>
+                            <p class="model-spec-line"><strong>Points forts :</strong> <span id="model-spec-strengths"></span></p>
+                            <p class="model-spec-line"><strong>Compromis :</strong> <span id="model-spec-tradeoffs"></span></p>
+                        </div>
+                    </div>
+
+                    <div class="field field-full">
+                        <label class="checkbox-row" for="ing-incremental">
+                            <input id="ing-incremental" type="checkbox">
+                            <span>Mise &agrave; jour incr&eacute;mentale (par empreinte SHA-256)</span>
+                        </label>
+                        <p class="hint">Si la base <code>.db</code> existe d&eacute;j&agrave;, ne revectorise que les fichiers ajout&eacute;s ou modifi&eacute;s et retire les fichiers supprim&eacute;s (conserve le mod&egrave;le de la base existante).</p>
                     </div>
 
                     <div class="field">

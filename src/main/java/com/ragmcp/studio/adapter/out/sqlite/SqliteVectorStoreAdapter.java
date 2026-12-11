@@ -20,8 +20,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
@@ -36,9 +38,44 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
     private static final String KEY_CREATED_AT = "created_at";
     private static final Pattern FTS_TOKEN_PATTERN = Pattern.compile("[\\p{L}\\p{N}]+");
 
+    private static final Set<String> STOP_WORDS = Set.of(
+            // French stop words
+            "alors", "au", "aucuns", "aussi", "autre", "avant", "avec", "avoir", "bon", "car", "ce",
+            "cela", "ces", "cet", "cette", "ceux", "chaque", "ci", "comme", "comment", "dans", "de",
+            "des", "du", "dedans", "dehors", "depuis", "devrait", "doit", "donc", "dos", "debut",
+            "elle", "elles", "en", "encore", "essai", "est", "et", "eu", "fait", "faites", "fois",
+            "font", "hors", "ici", "il", "ils", "je", "juste", "la", "le", "les", "leur", "lui",
+            "ma", "maintenant", "mais", "mes", "mine", "moins", "mon", "mot", "meme", "ni", "nommes",
+            "notre", "nous", "nouveaux", "ou", "par", "parce", "parole", "pas", "personnes", "peut",
+            "peu", "piece", "plupart", "pour", "pourquoi", "quand", "que", "quel", "quelle", "quelles",
+            "quels", "qui", "quoi", "sa", "sans", "ses", "seulement", "si", "sien", "son", "sont",
+            "sous", "soyez", "sujet", "sur", "ta", "tandis", "tellement", "tels", "tes", "ton", "tous",
+            "tout", "trop", "tres", "tu", "un", "une", "valeur", "voie", "voient", "vont", "votre",
+            "vous", "vu", "ca", "etaient", "etat", "etions", "ete", "etre",
+            // English stop words
+            "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could",
+            "did", "do", "does", "doing", "for", "from", "had", "has", "have", "having", "he", "her",
+            "here", "hers", "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just",
+            "me", "more", "most", "my", "no", "nor", "not", "now", "of", "off", "on", "once", "only",
+            "or", "other", "our", "out", "over", "own", "same", "she", "should", "so", "some", "such",
+            "than", "that", "the", "their", "them", "then", "there", "these", "they", "this", "those",
+            "through", "to", "too", "under", "until", "up", "very", "was", "we", "were", "what",
+            "when", "where", "which", "while", "who", "whom", "why", "will", "with", "would", "you",
+            "your"
+    );
+
     private final ConcurrentHashMap<String, CachedDb> cache = new ConcurrentHashMap<>();
 
     public SqliteVectorStoreAdapter() {
+    }
+
+    @Override
+    public boolean databaseExists(String dbPath) {
+        if (dbPath == null || dbPath.isBlank()) {
+            return false;
+        }
+        Path path = normalizePath(dbPath);
+        return Files.exists(path) && Files.isRegularFile(path);
     }
 
     @Override
@@ -61,12 +98,22 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
                 stmt.execute("DROP TRIGGER IF EXISTS chunks_au");
                 stmt.execute("DROP TABLE IF EXISTS chunks_fts");
                 stmt.execute("DROP TABLE IF EXISTS chunks");
+                stmt.execute("DROP TABLE IF EXISTS documents");
                 stmt.execute("DROP TABLE IF EXISTS metadata");
 
                 stmt.execute("""
                         CREATE TABLE IF NOT EXISTS metadata (
                             key TEXT PRIMARY KEY,
                             value TEXT
+                        )
+                        """);
+
+                stmt.execute("""
+                        CREATE TABLE IF NOT EXISTS documents (
+                            source TEXT PRIMARY KEY,
+                            content_hash TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            chunk_count INTEGER NOT NULL
                         )
                         """);
 
@@ -80,12 +127,15 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
                         )
                         """);
 
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source)");
+
                 stmt.execute("""
                         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                             content,
                             title,
                             content='chunks',
-                            content_rowid='id'
+                            content_rowid='id',
+                            tokenize='unicode61 remove_diacritics 2'
                         )
                         """);
 
@@ -169,6 +219,137 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
             throw new IllegalStateException("Failed to save chunks to SQLite database at " + path + ": " + e.getMessage(), e);
         } finally {
             evictCache(path.toString());
+        }
+    }
+
+    @Override
+    public void replaceDocumentChunks(String dbPath, String source, String contentHash, List<Chunk> chunks) {
+        Path path = normalizePath(dbPath);
+        if (source == null || source.isBlank()) {
+            throw new IllegalArgumentException("source must not be blank");
+        }
+        if (contentHash == null || contentHash.isBlank()) {
+            throw new IllegalArgumentException("contentHash must not be blank");
+        }
+        requireExistingDatabaseFile(path);
+
+        List<Chunk> safeChunks = chunks == null ? List.of() : chunks;
+
+        try (Connection conn = openConnection(path, true)) {
+            conn.setAutoCommit(false);
+            try {
+                ensureDocumentsTable(conn);
+
+                try (PreparedStatement deleteStmt = conn.prepareStatement("DELETE FROM chunks WHERE source = ?")) {
+                    deleteStmt.setString(1, source);
+                    deleteStmt.executeUpdate();
+                }
+
+                if (!safeChunks.isEmpty()) {
+                    try (PreparedStatement insertStmt = conn.prepareStatement(
+                            "INSERT INTO chunks (source, title, content, embedding) VALUES (?, ?, ?, ?)")) {
+                        for (Chunk chunk : safeChunks) {
+                            if (chunk == null) {
+                                throw new IllegalArgumentException("Chunk list must not contain null elements");
+                            }
+                            float[] embedding = chunk.embedding();
+                            if (embedding == null || embedding.length == 0) {
+                                throw new IllegalArgumentException("Chunk embedding must not be null or empty for source: " + source);
+                            }
+                            insertStmt.setString(1, source);
+                            insertStmt.setString(2, chunk.title());
+                            insertStmt.setString(3, chunk.content());
+                            insertStmt.setBytes(4, VectorMath.toBytes(embedding));
+                            insertStmt.addBatch();
+                        }
+                        insertStmt.executeBatch();
+                    }
+                }
+
+                try (PreparedStatement upsertDoc = conn.prepareStatement("""
+                        INSERT INTO documents (source, content_hash, updated_at, chunk_count)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(source) DO UPDATE SET
+                            content_hash = excluded.content_hash,
+                            updated_at = excluded.updated_at,
+                            chunk_count = excluded.chunk_count
+                        """)) {
+                    upsertDoc.setString(1, source);
+                    upsertDoc.setString(2, contentHash);
+                    upsertDoc.setString(3, Instant.now().toString());
+                    upsertDoc.setInt(4, safeChunks.size());
+                    upsertDoc.executeUpdate();
+                }
+
+                conn.commit();
+            } catch (SQLException | RuntimeException e) {
+                rollbackQuietly(conn);
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to replace chunks for '" + source + "' in " + path + ": " + e.getMessage(), e);
+        } finally {
+            evictCache(path.toString());
+        }
+    }
+
+    @Override
+    public boolean deleteDocument(String dbPath, String source) {
+        Path path = normalizePath(dbPath);
+        if (source == null || source.isBlank()) {
+            throw new IllegalArgumentException("source must not be blank");
+        }
+        requireExistingDatabaseFile(path);
+
+        try (Connection conn = openConnection(path, true)) {
+            conn.setAutoCommit(false);
+            try {
+                int deletedChunks;
+                try (PreparedStatement ps = conn.prepareStatement("DELETE FROM chunks WHERE source = ?")) {
+                    ps.setString(1, source);
+                    deletedChunks = ps.executeUpdate();
+                }
+
+                int deletedDocs = 0;
+                if (tableExists(conn, "documents")) {
+                    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM documents WHERE source = ?")) {
+                        ps.setString(1, source);
+                        deletedDocs = ps.executeUpdate();
+                    }
+                }
+
+                conn.commit();
+                return deletedChunks > 0 || deletedDocs > 0;
+            } catch (SQLException | RuntimeException e) {
+                rollbackQuietly(conn);
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to delete document '" + source + "' from " + path + ": " + e.getMessage(), e);
+        } finally {
+            evictCache(path.toString());
+        }
+    }
+
+    @Override
+    public Map<String, String> listDocumentHashes(String dbPath) {
+        Path path = normalizePath(dbPath);
+        requireExistingDatabaseFile(path);
+
+        Map<String, String> hashes = new LinkedHashMap<>();
+        try (Connection conn = openConnection(path, false)) {
+            if (!tableExists(conn, "documents")) {
+                return Map.of();
+            }
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery("SELECT source, content_hash FROM documents ORDER BY source")) {
+                while (rs.next()) {
+                    hashes.put(rs.getString(1), rs.getString(2));
+                }
+            }
+            return Map.copyOf(hashes);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to list document hashes from " + path + ": " + e.getMessage(), e);
         }
     }
 
@@ -297,7 +478,7 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
 
         List<ScoredChunk> results = new ArrayList<>();
         String sql = """
-                SELECT c.id, c.source, c.title, c.content, bm25(chunks_fts) AS rank
+                SELECT c.id, c.source, c.title, c.content, bm25(chunks_fts, 1.0, 2.0) AS rank
                 FROM chunks_fts
                 JOIN chunks c ON c.id = chunks_fts.rowid
                 WHERE chunks_fts MATCH ?
@@ -341,18 +522,57 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
         if (rawQuery == null || rawQuery.isBlank()) {
             return "";
         }
-        Set<String> tokens = new LinkedHashSet<>();
+        Set<String> allTokens = new LinkedHashSet<>();
+        Set<String> filteredTokens = new LinkedHashSet<>();
         Matcher matcher = FTS_TOKEN_PATTERN.matcher(rawQuery);
         while (matcher.find()) {
             String token = matcher.group();
-            if (!token.isEmpty()) {
-                tokens.add("\"" + token.replace("\"", "\"\"") + "\"");
+            if (token.isEmpty()) {
+                continue;
+            }
+            String quoted = "\"" + token.replace("\"", "\"\"") + "\"";
+            allTokens.add(quoted);
+            String normalized = normalizeForStopWordCheck(token);
+            boolean isSingleLetter = normalized.length() == 1 && !Character.isDigit(normalized.charAt(0));
+            if (!isSingleLetter && !STOP_WORDS.contains(normalized)) {
+                filteredTokens.add(quoted);
             }
         }
-        if (tokens.isEmpty()) {
+        Set<String> chosen = filteredTokens.isEmpty() ? allTokens : filteredTokens;
+        if (chosen.isEmpty()) {
             return "";
         }
-        return String.join(" OR ", tokens);
+        return String.join(" OR ", chosen);
+    }
+
+    private static String normalizeForStopWordCheck(String token) {
+        String lower = token.toLowerCase(Locale.ROOT);
+        String decomposed = java.text.Normalizer.normalize(lower, java.text.Normalizer.Form.NFD);
+        return decomposed.replaceAll("\\p{M}+", "");
+    }
+
+    private static void ensureDocumentsTable(Connection conn) throws SQLException {
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE IF NOT EXISTS documents (
+                        source TEXT PRIMARY KEY,
+                        content_hash TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        chunk_count INTEGER NOT NULL
+                    )
+                    """);
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source)");
+        }
+    }
+
+    private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
+            ps.setString(1, tableName);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
     }
 
     private CachedDb getOrLoadCache(Path path) {
