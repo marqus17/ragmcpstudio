@@ -358,6 +358,7 @@ public class DynamicMcpServerAdapter implements McpServerControllerPort, AutoClo
         ArrayNode tools = objectMapper.createArrayNode();
         tools.add(buildSearchDocsToolSchema());
         tools.add(buildListIndexedSourcesToolSchema());
+        tools.add(buildGetDocumentationDateToolSchema());
 
         ObjectNode result = objectMapper.createObjectNode();
         result.set("tools", tools);
@@ -414,6 +415,21 @@ public class DynamicMcpServerAdapter implements McpServerControllerPort, AutoClo
         return tool;
     }
 
+    private ObjectNode buildGetDocumentationDateToolSchema() {
+        ObjectNode tool = objectMapper.createObjectNode();
+        tool.put("name", "get_documentation_date");
+        tool.put("description",
+                "Returns the date when the documentation was last indexed in the RAG database.");
+
+        ObjectNode inputSchema = objectMapper.createObjectNode();
+        inputSchema.put("type", "object");
+        inputSchema.set("properties", objectMapper.createObjectNode());
+        inputSchema.put("additionalProperties", false);
+
+        tool.set("inputSchema", inputSchema);
+        return tool;
+    }
+
     private ObjectNode handleToolsCall(JsonNode idNode, JsonNode paramsNode) {
         if (paramsNode == null || !paramsNode.isObject()) {
             return createErrorResponse(idNode, JSONRPC_INVALID_PARAMS, "Missing or invalid 'params' object");
@@ -430,6 +446,7 @@ public class DynamicMcpServerAdapter implements McpServerControllerPort, AutoClo
         return switch (toolName) {
             case "search_docs" -> executeSearchDocs(idNode, arguments);
             case "list_indexed_sources" -> executeListIndexedSources(idNode);
+            case "get_documentation_date" -> executeGetDocumentationDate(idNode);
             default -> createErrorResponse(idNode, JSONRPC_INVALID_PARAMS, "Unknown tool: " + toolName);
         };
     }
@@ -485,6 +502,24 @@ public class DynamicMcpServerAdapter implements McpServerControllerPort, AutoClo
         } catch (RuntimeException e) {
             String message = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             return createToolResult(idNode, "Failed to list indexed sources: " + message, true);
+        }
+    }
+
+    private ObjectNode executeGetDocumentationDate(JsonNode idNode) {
+        String dbPath = this.activeDbPath;
+        if (dbPath == null) {
+            return createToolResult(idNode, "MCP server has no active database configured.", true);
+        }
+
+        try {
+            DatabaseMetadata metadata = searchService.inspectDatabase(dbPath);
+            if (metadata == null || metadata.lastIndexedAt() == null || metadata.lastIndexedAt().isBlank()) {
+                return createToolResult(idNode, "No documentation date available.", true);
+            }
+            return createToolResult(idNode, "Documentation last indexed at: " + metadata.lastIndexedAt(), false);
+        } catch (RuntimeException e) {
+            String message = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            return createToolResult(idNode, "Failed to get documentation date: " + message, true);
         }
     }
 

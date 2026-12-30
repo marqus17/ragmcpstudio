@@ -13,6 +13,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,7 +44,7 @@ class SqliteVectorStoreAdapterTest {
         assertThat(meta.documentCount()).isEqualTo(2L);
         assertThat(meta.chunkCount()).isEqualTo(3L);
         assertThat(meta.createdAt()).isNotBlank();
-        assertThat(Instant.parse(meta.createdAt())).isNotNull();
+        assertThat(OffsetDateTime.parse(meta.createdAt())).isNotNull();
 
         List<SourceSummary> sources = adapter.listIndexedSources(dbFile.toString());
         assertThat(sources).containsExactly(

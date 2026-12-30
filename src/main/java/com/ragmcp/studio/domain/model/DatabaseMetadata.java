@@ -5,6 +5,7 @@ public record DatabaseMetadata(
         int dimensions,
         long documentCount,
         long chunkCount,
-        String createdAt
+        String createdAt,
+        String lastIndexedAt
 ) {
 }

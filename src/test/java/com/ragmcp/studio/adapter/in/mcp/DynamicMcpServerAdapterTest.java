@@ -128,7 +128,7 @@ class DynamicMcpServerAdapterTest {
         assertThat(listResp.statusCode()).isEqualTo(200);
         JsonNode tools = objectMapper.readTree(listResp.body()).path("result").path("tools");
         assertThat(tools.isArray()).isTrue();
-        assertThat(tools).hasSize(2);
+        assertThat(tools).hasSize(3);
 
         JsonNode searchTool = tools.get(0);
         assertThat(searchTool.path("name").asText()).isEqualTo("search_docs");
@@ -140,6 +140,10 @@ class DynamicMcpServerAdapterTest {
         assertThat(listSourcesTool.path("name").asText()).isEqualTo("list_indexed_sources");
         assertThat(listSourcesTool.path("inputSchema").path("type").asText()).isEqualTo("object");
         assertThat(listSourcesTool.path("inputSchema").path("additionalProperties").asBoolean()).isFalse();
+
+        JsonNode docDateTool = tools.get(2);
+        assertThat(docDateTool.path("name").asText()).isEqualTo("get_documentation_date");
+        assertThat(docDateTool.path("inputSchema").path("type").asText()).isEqualTo("object");
 
         // 5. tools/call -> search_docs
         HttpResponse<String> searchResp = postJson(endpoint, """
@@ -357,7 +361,7 @@ class DynamicMcpServerAdapterTest {
             if (failMetadata.get()) {
                 throw new IllegalStateException("Database not found: " + dbPath);
             }
-            return new DatabaseMetadata("e5-small-v2-q", 3, 2, 16, "2026-11-22T10:00:00Z");
+            return new DatabaseMetadata("e5-small-v2-q", 3, 2, 16, "2026-11-22T10:00:00Z", "2026-11-22T10:00:00Z");
         }
 
         @Override
@@ -386,6 +390,10 @@ class DynamicMcpServerAdapterTest {
 
         @Override
         public void evictCache(String dbPath) {
+        }
+
+        @Override
+        public void updateLastIndexedAt(String dbPath, String lastIndexedAt) {
         }
     }
 }

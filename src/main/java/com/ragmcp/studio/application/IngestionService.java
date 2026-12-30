@@ -16,7 +16,9 @@ import com.ragmcp.studio.domain.service.DocumentChunker;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -312,6 +314,7 @@ public class IngestionService implements AutoCloseable {
             }
 
             vectorStore.evictCache(config.dbPath());
+            vectorStore.updateLastIndexedAt(config.dbPath(), ZonedDateTime.now(ZoneId.of("Europe/Paris")).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
             long durationMs = (System.nanoTime() - startNanos) / 1_000_000L;
             if (incrementalSync) {
                 appendLog(logs, "Sync completed: " + updatedFiles + " updated, " + skippedUnchanged

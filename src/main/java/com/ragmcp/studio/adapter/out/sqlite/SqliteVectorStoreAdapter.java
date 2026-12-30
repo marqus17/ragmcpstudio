@@ -17,6 +17,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -36,6 +39,7 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
     private static final String KEY_EMBED_MODEL = "embed_model";
     private static final String KEY_DIMENSIONS = "dimensions";
     private static final String KEY_CREATED_AT = "created_at";
+    private static final String KEY_LAST_INDEXED_AT = "last_indexed_at";
     private static final Pattern FTS_TOKEN_PATTERN = Pattern.compile("[\\p{L}\\p{N}]+");
 
     private static final Set<String> STOP_WORDS = Set.of(
@@ -162,14 +166,15 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
                         END
                         """);
 
-                String createdAt = Instant.now().toString();
-                try (PreparedStatement insertMeta = conn.prepareStatement(
-                        "INSERT INTO metadata (key, value) VALUES (?, ?)")) {
-                    insertMetadataRow(insertMeta, KEY_EMBED_MODEL, embedModel);
-                    insertMetadataRow(insertMeta, KEY_DIMENSIONS, Integer.toString(dimensions));
-                    insertMetadataRow(insertMeta, KEY_CREATED_AT, createdAt);
-                    insertMeta.executeBatch();
-                }
+                 String createdAt = ZonedDateTime.now(ZoneId.of("Europe/Paris")).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                 try (PreparedStatement insertMeta = conn.prepareStatement(
+                         "INSERT INTO metadata (key, value) VALUES (?, ?)")) {
+                     insertMetadataRow(insertMeta, KEY_EMBED_MODEL, embedModel);
+                     insertMetadataRow(insertMeta, KEY_DIMENSIONS, Integer.toString(dimensions));
+                     insertMetadataRow(insertMeta, KEY_CREATED_AT, createdAt);
+                     insertMetadataRow(insertMeta, KEY_LAST_INDEXED_AT, createdAt);
+                     insertMeta.executeBatch();
+                 }
 
                 conn.commit();
             } catch (SQLException e) {
@@ -276,7 +281,7 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
                         """)) {
                     upsertDoc.setString(1, source);
                     upsertDoc.setString(2, contentHash);
-                    upsertDoc.setString(3, Instant.now().toString());
+                     upsertDoc.setString(3, ZonedDateTime.now(ZoneId.of("Europe/Paris")).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
                     upsertDoc.setInt(4, safeChunks.size());
                     upsertDoc.executeUpdate();
                 }
@@ -395,7 +400,8 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
                 }
             }
 
-            return new DatabaseMetadata(embedModel, dimensions, documentCount, chunkCount, createdAt);
+            String lastIndexedAt = meta.getOrDefault(KEY_LAST_INDEXED_AT, "");
+            return new DatabaseMetadata(embedModel, dimensions, documentCount, chunkCount, createdAt, lastIndexedAt);
         } catch (SQLException e) {
             throw new IllegalStateException("Not a valid RAG SQLite database at " + path + ": " + e.getMessage(), e);
         }
@@ -516,6 +522,35 @@ public class SqliteVectorStoreAdapter implements VectorStorePort {
         }
         String key = Path.of(dbPath).toAbsolutePath().normalize().toString();
         cache.remove(key);
+    }
+
+    @Override
+    public void updateLastIndexedAt(String dbPath, String lastIndexedAt) {
+        Path path = normalizePath(dbPath);
+        requireExistingDatabaseFile(path);
+
+        if (lastIndexedAt == null || lastIndexedAt.isBlank()) {
+            throw new IllegalArgumentException("lastIndexedAt must not be blank");
+        }
+
+        try (Connection conn = openConnection(path, true)) {
+            conn.setAutoCommit(false);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO metadata (key, value) VALUES (?, ?) " +
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value")) {
+                ps.setString(1, KEY_LAST_INDEXED_AT);
+                ps.setString(2, lastIndexedAt);
+                ps.executeUpdate();
+                conn.commit();
+            } catch (SQLException e) {
+                rollbackQuietly(conn);
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to update last_indexed_at for database at " + path + ": " + e.getMessage(), e);
+        } finally {
+            evictCache(path.toString());
+        }
     }
 
     static String sanitizeFts5Query(String rawQuery) {

@@ -31,4 +31,6 @@ public interface VectorStorePort {
     List<ScoredChunk> searchByFts5(String dbPath, String query, int limit);
 
     void evictCache(String dbPath);
+
+    void updateLastIndexedAt(String dbPath, String lastIndexedAt);
 }
